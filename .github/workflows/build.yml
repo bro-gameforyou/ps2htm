@@ -9,7 +9,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build with ps2dev
         run: |
-          docker run --rm -v "$PWD":/src -w /src ps2dev/ps2dev:latest make
+          docker run --rm -v "$PWD":/src -w /src ps2dev/ps2dev:latest sh -c '
+            export PS2DEV=/usr/local/ps2dev
+            export PS2SDK=$PS2DEV/ps2sdk
+            export GSKIT=$PS2DEV/gsKit
+            export PATH=$PATH:$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PS2SDK/bin:/usr/bin:/bin
+            which make || (apt-get update && apt-get install -y make)
+            make'
       - uses: actions/upload-artifact@v4
         with:
           name: htmlviewer
