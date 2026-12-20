@@ -16,6 +16,11 @@
 #include <sys/stat.h>
 #include "font_data.h"
 
+#ifndef GS_SETREG_ALPHA
+#define GS_SETREG_ALPHA(A, B, C, D, FIX) \
+    (((u64)(A) & 3) | (((u64)(B) & 3) << 2) | (((u64)(C) & 3) << 4) | (((u64)(D) & 3) << 6) | (((u64)(FIX) & 0xFF) << 32))
+#endif
+
 #define PATHLEN  256
 #define MAXGLYPH 70000
 #define MAXLINES 8000
@@ -37,9 +42,14 @@ static GSTEXTURE atlas;
 static int SW = 640, SH = 448;
 
 /* ================= drawing primitives ================= */
-static int alpha8(unsigned c) { int a = (int)(c >> 24); return a >= 255 ? 128 : a * 128 / 255; }
+static int ainv;                     /* fallback: invert alpha in software (SELECT toggles) */
+static int alpha8(unsigned c) {
+    int a = (int)(c >> 24), v = a >= 255 ? 128 : a * 128 / 255;
+    return ainv ? 128 - v : v;
+}
 static u64 C_SOLID(unsigned c) { return GS_SETREG_RGBAQ((c >> 16) & 255, (c >> 8) & 255, c & 255, alpha8(c), 0); }
-static u64 C_TEX(unsigned c)   { return GS_SETREG_RGBAQ(((c >> 16) & 255) >> 1, ((c >> 8) & 255) >> 1, (c & 255) >> 1, alpha8(c), 0); }
+/* textured prims: in fallback mode only the texture alpha is inverted, the vertex alpha stays 1.0 */
+static u64 C_TEX(unsigned c)   { return GS_SETREG_RGBAQ(((c >> 16) & 255) >> 1, ((c >> 8) & 255) >> 1, (c & 255) >> 1, ainv ? 128 : alpha8(c), 0); }
 static unsigned lerpc(unsigned c1, unsigned c2, int t) {           /* t: 0..256 */
     unsigned r = 0; int k;
     for (k = 0; k < 32; k += 8) {
@@ -48,13 +58,29 @@ static unsigned lerpc(unsigned c1, unsigned c2, int t) {           /* t: 0..256 
     }
     return r;
 }
+static int pbytes, pmax = 1500000;     /* per-frame GS queue budget (bytes) */
+static int spend(int n) { if (pbytes + n > pmax) return 0; pbytes += n; return 1; }
 static void rect(float x1, float y1, float x2, float y2, unsigned c) {
-    if (x2 <= x1 || y2 <= y1) return;
+    if (x2 <= x1 || y2 <= y1 || (c >> 24) == 0 || !spend(112)) return;
+    /* opaque shapes are drawn with blending OFF so they always show up, whatever the blend state is */
+    gs->PrimAlphaEnable = ((c >> 24) == 255) ? GS_SETTING_OFF : GS_SETTING_ON;
     gsKit_prim_sprite(gs, x1, y1, x2, y2, 1, C_SOLID(c));
 }
 static void quadg(float x1, float y1, float x2, float y2, unsigned tl, unsigned tr, unsigned bl, unsigned br) {
-    if (x2 <= x1 || y2 <= y1) return;
-    gsKit_prim_quad_gouraud(gs, x1, y1, x2, y1, x1, y2, x2, y2, 1, C_SOLID(tl), C_SOLID(tr), C_SOLID(bl), C_SOLID(br));
+    float w = x2 - x1, h = y2 - y1; int n, i;
+    if (w <= 0 || h <= 0) return;
+    if (tl == tr && bl == br && tl == bl) { rect(x1, y1, x2, y2, tl); return; }
+    if (tl == bl && tr == br) {                       /* horizontal gradient */
+        n = (int)(w / 4); if (n < 1) n = 1; if (n > 96) n = 96;
+        for (i = 0; i < n; i++)
+            rect(x1 + w * i / n, y1, x1 + w * (i + 1) / n, y2, lerpc(tl, tr, (2 * i + 1) * 256 / (2 * n)));
+        return;
+    }
+    n = (int)(h / 4); if (n < 1) n = 1; if (n > 96) n = 96;   /* vertical gradient */
+    for (i = 0; i < n; i++) {
+        int t = (2 * i + 1) * 256 / (2 * n);
+        rect(x1, y1 + h * i / n, x2, y1 + h * (i + 1) / n, lerpc(lerpc(tl, tr, 128), lerpc(bl, br, 128), t));
+    }
 }
 static int adv8(int ch, int px) {              /* advance in 1/8 pixel */
     if (ch < 32 || ch > 127) ch = '?';
@@ -66,8 +92,10 @@ static void glyph_draw(float x, float base, int px, int ch, unsigned color, int 
     if (px <= 26) { g = &font_g0[ch - 32]; s = (float)px / FA_PX0; }
     else          { g = &font_g1[ch - 32]; s = (float)px / FA_PX1; }
     if (!g->w) return;
+    gs->PrimAlphaEnable = GS_SETTING_ON;
     y1 = base - g->yo * s;
     for (pass = 0; pass <= (bold ? 1 : 0); pass++) {
+        if (!spend(176)) return;
         x1 = x + g->xo * s + pass * (px / 24 + 1);
         gsKit_prim_sprite_texture(gs, &atlas, x1, y1, (float)g->u, (float)g->v, x1 + g->w * s, y1 + g->h * s,
                                   (float)(g->u + g->w), (float)(g->v + g->h), 1, C_TEX(color));
@@ -82,6 +110,22 @@ static int str_w(const char *s, int px) {
     return w / 8;
 }
 static GSTEXTURE uitex;
+static u32 *atlas_mem, *ui_mem;
+static unsigned char ui_a[128 * 64];
+static void fill_tex(void) {
+    int n = FA_W * FA_H, i;
+    for (i = 0; i < n; i++) {
+        unsigned char b = font_atlas4[i >> 1];
+        int v = (i & 1) ? (b >> 4) : (b & 15), a = v * 128 / 15;
+        if (ainv) a = 128 - a;
+        atlas_mem[i] = ((u32)a << 24) | 0x00FFFFFF;
+    }
+    for (i = 0; i < 128 * 64; i++) {
+        int a = ui_a[i];
+        if (ainv) a = 128 - a;
+        ui_mem[i] = ((u32)a << 24) | 0x00FFFFFF;
+    }
+}
 static void upload_tex(GSTEXTURE *t, int w, int h, u32 *mem) {
     memset(t, 0, sizeof *t);
     t->Width = w; t->Height = h; t->PSM = GS_PSM_CT32; t->Mem = mem; t->Filter = GS_FILTER_LINEAR;
@@ -89,31 +133,39 @@ static void upload_tex(GSTEXTURE *t, int w, int h, u32 *mem) {
     gsKit_texture_upload(gs, t);
 }
 static void make_textures(void) {
-    int n = FA_W * FA_H, i, x, y;
-    u32 *mem = (u32 *)memalign(128, n * 4), *ui;
-    for (i = 0; i < n; i++) {
-        unsigned char b = font_atlas4[i >> 1];
-        int v = (i & 1) ? (b >> 4) : (b & 15);
-        mem[i] = ((u32)(v * 128 / 15) << 24) | 0x00FFFFFF;
-    }
-    upload_tex(&atlas, FA_W, FA_H, mem);
+    int x, y;
+    atlas_mem = (u32 *)memalign(128, FA_W * FA_H * 4);
+    ui_mem = (u32 *)memalign(128, 128 * 64 * 4);
+    memset(ui_a, 0, sizeof ui_a);
     /* UI texture 128x64: [2..34]x[2..34] rounded-corner mask, [66..98]x[2..34] shadow falloff */
-    ui = (u32 *)memalign(128, 128 * 64 * 4);
-    memset(ui, 0, 128 * 64 * 4);
     for (y = 0; y < 32; y++) for (x = 0; x < 32; x++) {
         float dx = 32.0f - (x + 0.5f), dy = 32.0f - (y + 0.5f), d = sqrtf(dx * dx + dy * dy), a, t;
         a = 32.5f - d; if (a < 0) a = 0; if (a > 1) a = 1;
-        ui[(y + 2) * 128 + (x + 2)] = ((u32)(a * 128) << 24) | 0x00FFFFFF;
+        ui_a[(y + 2) * 128 + (x + 2)] = (unsigned char)(a * 128);
         t = 1.0f - d / 32.0f; if (t < 0) t = 0;
         t = t * t * (3 - 2 * t);
-        ui[(y + 2) * 128 + (x + 66)] = ((u32)(t * 128) << 24) | 0x00FFFFFF;
+        ui_a[(y + 2) * 128 + (x + 66)] = (unsigned char)(t * 128);
     }
-    upload_tex(&uitex, 128, 64, ui);
+    fill_tex();
+    upload_tex(&atlas, FA_W, FA_H, atlas_mem);
+    upload_tex(&uitex, 128, 64, ui_mem);
+}
+static void refresh_textures(void) {
+    fill_tex();
+    gsKit_texture_upload(gs, &atlas);
+    gsKit_texture_upload(gs, &uitex);
+}
+static void frame_begin(void) {
+    pbytes = 0;
+    gsKit_clear(gs, GS_SETREG_RGBAQ(0, 0, 0, 0, 0));
+    gs->PrimAlphaEnable = GS_SETTING_ON;
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
 }
 /* one corner piece: kind 0 = rounded mask, 1 = shadow falloff; flips mirror the top-left master */
 static void corner(float x, float y, float sz, int fx, int fy, int kind, unsigned color) {
     float u0 = (kind ? 66.0f : 2.0f), v0 = 2.0f, ua = u0, ub = u0 + 32, va = v0, vb = v0 + 32, t;
-    if (sz < 1) return;
+    if (sz < 1 || (color >> 24) == 0 || (ainv && kind == 1) || !spend(176)) return;
+    gs->PrimAlphaEnable = GS_SETTING_ON;
     if (fx) { t = ua; ua = ub; ub = t; }
     if (fy) { t = va; va = vb; vb = t; }
     gsKit_prim_sprite_texture(gs, &uitex, x, y, ua, va, x + sz, y + sz, ub, vb, 1, C_TEX(color));
@@ -137,6 +189,18 @@ static void soft_shadow(float x1, float y1, float x2, float y2, float b, unsigne
     unsigned c0 = c & 0x00FFFFFF;
     if (b < 1) return;
     rect(x1, y1, x2, y2, c);
+    if (ainv) {                                   /* fallback: texture-free concentric rings */
+        int n = (int)b, i;
+        for (i = 0; i < n; i++) {
+            float t = 1.0f - (float)i / n, o = (float)i;
+            unsigned cc = c0 | ((unsigned)((c >> 24) * t * t) << 24);
+            rect(x1 - o - 1, y1 - o - 1, x2 + o + 1, y1 - o, cc);
+            rect(x1 - o - 1, y2 + o, x2 + o + 1, y2 + o + 1, cc);
+            rect(x1 - o - 1, y1 - o, x1 - o, y2 + o, cc);
+            rect(x2 + o, y1 - o, x2 + o + 1, y2 + o, cc);
+        }
+        return;
+    }
     quadg(x1, y1 - b, x2, y1, c0, c0, c, c);          /* top */
     quadg(x1, y2, x2, y2 + b, c, c, c0, c0);          /* bottom */
     quadg(x1 - b, y1, x1, y2, c0, c, c0, c);          /* left */
@@ -1014,6 +1078,7 @@ static void draw_page_bg(void) {
 }
 static void draw_view(void) {
     int i, j, top = TOPBAR, dy = top - scroll; char b[160];
+    frame_begin();
     draw_page_bg();
     for (i = 0; i < nbox; i++) {
         const Box *bx = &boxes[i];
@@ -1059,7 +1124,7 @@ static void draw_view(void) {
     top_bar(title[0] ? title : curfile, b);
     if (msg[0]) snprintf(b, sizeof b, "%s", msg);
     else if (sel >= 0) snprintf(b, sizeof b, "> %s", hrefs[sel]);
-    else snprintf(b, sizeof b, "X:link  O:back  L/R:links  L2/R2:zoom  TRI:files");
+    else snprintf(b, sizeof b, "X:link O:back L/R:links L2/R2:zoom TRI:files SEL:fix");
     bottom_bar(b, msg[0] ? 0xFFFFC040 : 0xFFB0F0B0);
     if (doc_h > view_h()) {                          /* scrollbar */
         float th = (float)view_h() * view_h() / doc_h, ty = (float)top + (float)view_h() * scroll / doc_h;
@@ -1080,6 +1145,7 @@ static void draw_icon(int dir, float x, float y) {
 }
 static void draw_browser(void) {
     int r, rows = (SH - TOPBAR - BOTBAR) / 30; char b[PATHLEN + 16];
+    frame_begin();
     quadg(0, 0, (float)SW, (float)SH, 0xFF18284A, 0xFF18284A, 0xFF080C18, 0xFF080C18);
     if (bsel < bscroll) bscroll = bsel;
     if (bsel >= bscroll + rows) bscroll = bsel - rows + 1;
@@ -1096,7 +1162,7 @@ static void draw_browser(void) {
     }
     snprintf(b, sizeof b, "HTML Viewer  %s", path[0] ? path : "(devices)");
     top_bar(b, NULL);
-    bottom_bar(msg[0] ? msg : "X:open  O:up  START:exit", msg[0] ? 0xFFFFC040 : 0xFFB0F0B0);
+    bottom_bar(msg[0] ? msg : "X:open  O:up  SELECT:fix-colors  START:exit", msg[0] ? 0xFFFFC040 : 0xFFB0F0B0);
 }
 
 #ifndef HOST_TEST
@@ -1110,7 +1176,7 @@ static void pad_init(void) {
     do { s = padGetState(0, 0); } while (s != PAD_STATE_STABLE && s != PAD_STATE_FINDCTP1);
 }
 static void gfx_init(void) {
-    gs = gsKit_init_global();
+    gs = gsKit_init_global_custom(2 * 1024 * 1024, 64 * 1024);
     gs->Height = (gs->Mode == GS_MODE_PAL) ? 512 : 448;
     gs->PSM = GS_PSM_CT32; gs->PSMZ = GS_PSMZ_16S;
     gs->ZBuffering = GS_SETTING_OFF; gs->DoubleBuffering = GS_SETTING_ON;
@@ -1119,9 +1185,21 @@ static void gfx_init(void) {
     dmaKit_chan_init(DMA_CHANNEL_GIF);
     gsKit_init_screen(gs);
     gsKit_mode_switch(gs, GS_ONESHOT);
-    gsKit_set_primalpha(gs, GS_BLEND_BACK2FRONT, 0);
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
     SW = gs->Width; SH = gs->Height;
     make_textures();
+}
+static char cfgpath[PATHLEN];
+static void cfg_load(void) {
+    FILE *f; int c;
+    if (!cfgpath[0] || !(f = fopen(cfgpath, "rb"))) return;
+    c = fgetc(f); fclose(f);
+    ainv = (c == '1');
+}
+static void cfg_save(void) {
+    FILE *f;
+    if (!cfgpath[0] || !(f = fopen(cfgpath, "wb"))) return;
+    fputc(ainv ? '1' : '0', f); fclose(f);
 }
 static void follow(int id) {
     char target[PATHLEN];
@@ -1134,9 +1212,14 @@ int main(int argc, char **argv) {
     unsigned short old = 0; int hold = 0;
     SifInitRpc(0);
     pad_init();
+    path[0] = 0; cfgpath[0] = 0;
+    if (argc > 0 && argv[0] && strchr(argv[0], ':')) {
+        dir_of(argv[0], path);
+        if (!strchr(path, '/')) path[0] = 0;
+        else snprintf(cfgpath, sizeof cfgpath, "%shtmlviewer.cfg", path);
+    }
+    cfg_load();
     gfx_init();
-    path[0] = 0;
-    if (argc > 0 && argv[0] && strchr(argv[0], ':')) { dir_of(argv[0], path); if (!strchr(path, '/')) path[0] = 0; }
     if (!list_dir(path)) { path[0] = 0; list_dir(path); }
     for (;;) {
         struct padButtonStatus b; unsigned short cur_b = 0, trig, act;
@@ -1147,6 +1230,7 @@ int main(int argc, char **argv) {
         if (hold > 14 && (hold % 3) == 0) act |= cur_b & (PAD_UP | PAD_DOWN);
         if (trig & PAD_START) Exit(0);
         if (act) msg[0] = 0;
+        if (trig & PAD_SELECT) { ainv = !ainv; refresh_textures(); cfg_save(); snprintf(msg, sizeof msg, "Blend fix %s (saved)", ainv ? "ON" : "OFF"); }
         if (mode == M_BROWSER) {
             if (act & PAD_UP) { if (bsel > 0) bsel--; }
             if (act & PAD_DOWN) { if (bsel < nent - 1) bsel++; }
