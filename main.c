@@ -82,49 +82,451 @@ static void quadg(float x1, float y1, float x2, float y2, unsigned tl, unsigned 
         rect(x1, y1 + h * i / n, x2, y1 + h * (i + 1) / n, lerpc(lerpc(tl, tr, 128), lerpc(bl, br, 128), t));
     }
 }
-static int adv8(int ch, int px) {              /* advance in 1/8 pixel */
-    if (ch < 32 || ch > 127) ch = '?';
-    return font_g1[ch - 32].adv16 * px / (2 * FA_PX1);
-}
-static void glyph_draw(float x, float base, int px, int ch, unsigned color, int bold) {
-    const FGlyph *g; float s, x1, y1; int pass;
-    if (ch < 33 || ch > 127) return;
-    if (px <= 26) { g = &font_g0[ch - 32]; s = (float)px / FA_PX0; }
-    else          { g = &font_g1[ch - 32]; s = (float)px / FA_PX1; }
-    if (!g->w) return;
-    gs->PrimAlphaEnable = GS_SETTING_ON;
-    y1 = base - g->yo * s;
-    for (pass = 0; pass <= (bold ? 1 : 0); pass++) {
-        if (!spend(176)) return;
-        x1 = x + g->xo * s + pass * (px / 24 + 1);
-        gsKit_prim_sprite_texture(gs, &atlas, x1, y1, (float)g->u, (float)g->v, x1 + g->w * s, y1 + g->h * s,
-                                  (float)(g->u + g->w), (float)(g->v + g->h), 1, C_TEX(color));
+/* ================= fonts: glyph store, dynamic atlas, emoji ================= */
+#define EMO_FLAG 0x80000000u
+#define TA_W 512
+#define TA_H 256
+#define EM_SLOT 34
+typedef struct { unsigned cp; unsigned short adv16; unsigned char w[2], h[2]; short xo[2], yo[2]; unsigned off[2]; unsigned char src; } GRec;
+static GRec *grec; static int ngrec; static GRec *gfast[256];
+static FILE *ffont; static unsigned fpool; static unsigned char *embpool; static int fonts_ext;
+static unsigned rd32(const unsigned char *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned)p[3] << 24); }
+static int rd16(const unsigned char *p) { return p[0] | (p[1] << 8); }
+static int rds16(const unsigned char *p) { int v = rd16(p); return v >= 32768 ? v - 65536 : v; }
+
+static void build_embedded(void) {         /* fallback: ASCII font compiled into the program */
+    int i, cls; unsigned pl = 0;
+    ngrec = 96; grec = (GRec *)malloc(sizeof(GRec) * ngrec); embpool = (unsigned char *)malloc(70000); memset(grec, 0, sizeof(GRec) * ngrec);
+    for (i = 0; i < 96; i++) {
+        GRec *g = &grec[i]; const FGlyph *fg[2]; fg[0] = &font_g0[i]; fg[1] = &font_g1[i];
+        g->cp = (i == 95) ? 0x2022u : (unsigned)(32 + i); g->adv16 = fg[1]->adv16; g->src = 1;
+        for (cls = 0; cls < 2; cls++) {
+            int w = fg[cls]->w, h = fg[cls]->h, x, y; g->w[cls] = (unsigned char)w; g->h[cls] = (unsigned char)h; g->xo[cls] = fg[cls]->xo; g->yo[cls] = fg[cls]->yo;
+            if (!w || !h) { g->off[cls] = 0xFFFFFFFFu; g->w[cls] = 0; continue; }
+            g->off[cls] = pl;
+            for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+                int ai = (fg[cls]->v + y) * FA_W + fg[cls]->u + x, nib = (font_atlas4[ai >> 1] >> ((ai & 1) * 4)) & 15, k = y * w + x;
+                if (!(k & 1)) embpool[pl + (k >> 1)] = (unsigned char)nib; else embpool[pl + (k >> 1)] |= (unsigned char)(nib << 4);
+            }
+            pl += (unsigned)((w * h + 1) / 2);
+        }
     }
 }
+static GRec *frec(unsigned cp) {
+    int lo = 0, hi = ngrec - 1;
+    if (cp < 256) return gfast[cp];
+    while (lo <= hi) { int m = (lo + hi) / 2; if (grec[m].cp == cp) return &grec[m]; if (grec[m].cp < cp) lo = m + 1; else hi = m - 1; }
+    return NULL;
+}
+static GRec *frec_fb(unsigned cp) { GRec *g = frec(cp); if (!g) g = frec(0xFFFD); if (!g) g = frec('?'); return g; }
+static void fonts_load(const char *dir) {
+    char pth[PATHLEN + 24]; unsigned char hd[24]; int i;
+    fonts_ext = 0;
+    snprintf(pth, sizeof pth, "%sps2font.dat", dir);
+    ffont = fopen(pth, "rb");
+    if (ffont && fread(hd, 1, 24, ffont) == 24 && !memcmp(hd, "PFN1", 4)) {
+        int n = (int)rd32(hd + 4); unsigned rs = rd32(hd + 20);
+        fpool = rd32(hd + 16);
+        if (rs == 28 && n > 0 && n < 200000) {
+            unsigned char *rb = (unsigned char *)malloc((size_t)n * 28);
+            if (rb && fread(rb, 1, (size_t)n * 28, ffont) == (size_t)n * 28) {
+                grec = (GRec *)malloc(sizeof(GRec) * n);
+                for (i = 0; i < n; i++) {
+                    const unsigned char *r = rb + i * 28; GRec *g = &grec[i];
+                    g->cp = rd32(r); g->adv16 = (unsigned short)rd16(r + 4); g->off[0] = rd32(r + 8); g->off[1] = rd32(r + 12);
+                    g->w[0] = r[16]; g->h[0] = r[17]; g->w[1] = r[18]; g->h[1] = r[19];
+                    g->xo[0] = (short)rds16(r + 20); g->yo[0] = (short)rds16(r + 22); g->xo[1] = (short)rds16(r + 24); g->yo[1] = (short)rds16(r + 26); g->src = 0;
+                }
+                ngrec = n; fonts_ext = 1;
+            }
+            free(rb);
+        }
+    }
+    if (!fonts_ext) { if (ffont) { fclose(ffont); ffont = NULL; } build_embedded(); }
+    for (i = 0; i < 256; i++) gfast[i] = NULL;
+    for (i = 0; i < ngrec; i++) if (grec[i].cp < 256) gfast[grec[i].cp] = &grec[i];
+}
+static int adv8(unsigned ch, int px) {              /* advance in 1/8 pixel */
+    GRec *g;
+    if (ch & EMO_FLAG) return px * 96 / 10;
+    g = frec_fb(ch);
+    if (!g) return px * 4;
+    return g->adv16 * px / (2 * FA_PX1);
+}
+
+/* ---- dynamic text atlas ---- */
+typedef struct { unsigned key; short u, v; } Slot;
+static Slot slots[2048];
+static int nslots, sx_, sy_, sh_, ta_dirty, ta_full;
+static unsigned char ta_a[TA_W * TA_H];
+static u32 *ta_mem;
+static unsigned char bmbuf[33000];
+static u32 ta_px(int a) { if (ainv) a = 128 - a; return ((u32)a << 24) | 0x00FFFFFF; }
+static void ta_clear(void) {
+    int i;
+    memset(ta_a, 0, sizeof ta_a); memset(slots, 0, sizeof slots); nslots = sx_ = sy_ = sh_ = 0; ta_full = 0; ta_dirty = 1;
+    if (ta_mem) for (i = 0; i < TA_W * TA_H; i++) ta_mem[i] = ta_px(0);
+}
+static int read_bitmap(const GRec *g, int cls) {
+    int n = (g->w[cls] * g->h[cls] + 1) / 2;
+    if (g->src == 1) { memcpy(bmbuf, embpool + g->off[cls], n); return 1; }
+    if (!ffont) return 0;
+    if (fseek(ffont, (long)(fpool + g->off[cls]), SEEK_SET) != 0) return 0;
+    return fread(bmbuf, 1, n, ffont) == (size_t)n;
+}
+static const Slot *tslot(const GRec *g, int cls) {
+    unsigned key = ((g->cp << 1) | (unsigned)cls) + 1, h = (key * 2654435761u) >> 21;
+    int w = g->w[cls], hh = g->h[cls], x, y;
+    while (slots[h].key) { if (slots[h].key == key) return &slots[h]; h = (h + 1) & 2047; }
+    if (nslots > 1400) { ta_full = 1; return NULL; }
+    if (sx_ + w + 2 > TA_W) { sx_ = 0; sy_ += sh_; sh_ = 0; }
+    if (sy_ + hh + 2 > TA_H) { ta_full = 1; return NULL; }
+    if (!read_bitmap(g, cls)) return NULL;
+    for (y = 0; y < hh; y++) for (x = 0; x < w; x++) {
+        int k = y * w + x, nib = (bmbuf[k >> 1] >> ((k & 1) * 4)) & 15, a = nib * 128 / 15, o = (sy_ + 1 + y) * TA_W + sx_ + 1 + x;
+        ta_a[o] = (unsigned char)a; if (ta_mem) ta_mem[o] = ta_px(a);
+    }
+    slots[h].key = key; slots[h].u = (short)(sx_ + 1); slots[h].v = (short)(sy_ + 1); nslots++;
+    sx_ += w + 2; if (hh + 2 > sh_) sh_ = hh + 2; ta_dirty = 1;
+    return &slots[h];
+}
+
+/* ---- emoji ---- */
+typedef struct { unsigned short n, img; unsigned cps[12]; } ESeq;
+static ESeq *eseq; static int neseq; static FILE *femoji; static unsigned em_img_off;
+static u32 *em_mem, *em_can; static GSTEXTURE emtex;
+static int em_slot_img[49], em_nslot, em_dirty, em_full;
+static void emoji_load(const char *dir) {
+    char pth[PATHLEN + 24]; unsigned char hd[20]; int i, k;
+    neseq = 0;
+    snprintf(pth, sizeof pth, "%sps2emoji.dat", dir);
+    femoji = fopen(pth, "rb");
+    if (!femoji) return;
+    if (fread(hd, 1, 20, femoji) == 20 && !memcmp(hd, "PEMJ", 4) && rd32(hd + 16) == 32) {
+        int n = (int)rd32(hd + 4); unsigned char *rb;
+        em_img_off = rd32(hd + 12);
+        if (n > 0 && n < 100000 && (rb = (unsigned char *)malloc((size_t)n * 52)) != NULL) {
+            if (fread(rb, 1, (size_t)n * 52, femoji) == (size_t)n * 52) {
+                eseq = (ESeq *)malloc(sizeof(ESeq) * n);
+                for (i = 0; i < n; i++) { const unsigned char *r = rb + i * 52; eseq[i].n = (unsigned short)rd16(r); eseq[i].img = (unsigned short)rd16(r + 2); for (k = 0; k < 12; k++) eseq[i].cps[k] = rd32(r + 4 + k * 4); }
+                neseq = n;
+            }
+            free(rb);
+        }
+    }
+    if (!neseq) { fclose(femoji); femoji = NULL; }
+}
+static u32 em_px(unsigned w16, int inv) {
+    int r = (w16 & 15) * 17, g = ((w16 >> 4) & 15) * 17, b = ((w16 >> 8) & 15) * 17, a = ((w16 >> 12) & 15) * 128 / 15;
+    if (inv) a = 128 - a;
+    return ((u32)a << 24) | ((u32)b << 16) | ((u32)g << 8) | (u32)r;
+}
+static void em_clear(void) {
+    int i;
+    em_nslot = 0; em_full = 0; em_dirty = 1;
+    if (em_mem) for (i = 0; i < 256 * 256; i++) { em_can[i] = 0; em_mem[i] = em_px(0, ainv); }
+}
+static int em_get(int img, float *u, float *v) {
+    int i, col, row; unsigned char raw[2048];
+    for (i = 0; i < em_nslot; i++) if (em_slot_img[i] == img) goto found;
+    if (em_nslot >= 49) { em_full = 1; return 0; }
+    if (!femoji || fseek(femoji, (long)(em_img_off + (unsigned)img * 2048u), SEEK_SET) != 0 || fread(raw, 1, 2048, femoji) != 2048) return 0;
+    i = em_nslot++; em_slot_img[i] = img;
+    { int px, py, x0 = (i % 7) * EM_SLOT + 1, y0 = (i / 7) * EM_SLOT + 1;
+      unsigned px16[32 * 32]; int it;
+      for (py = 0; py < 32 * 32; py++) px16[py] = (unsigned)rd16(raw + py * 2);
+      /* bleed colour into fully transparent pixels so bilinear filtering does not create dark halos */
+      for (it = 0; it < 2; it++) {
+          unsigned tmp[32 * 32]; memcpy(tmp, px16, sizeof tmp);
+          for (py = 0; py < 32; py++) for (px = 0; px < 32; px++) {
+              if (px16[py * 32 + px] >> 12) continue;
+              { int dx, dy, n = 0, r = 0, g = 0, b = 0;
+                for (dy = -1; dy <= 1; dy++) for (dx = -1; dx <= 1; dx++) {
+                    int qx = px + dx, qy = py + dy; unsigned q;
+                    if (qx < 0 || qy < 0 || qx > 31 || qy > 31) continue;
+                    q = px16[qy * 32 + qx]; if (!(q >> 12)) continue;
+                    r += q & 15; g += (q >> 4) & 15; b += (q >> 8) & 15; n++;
+                }
+                if (n) tmp[py * 32 + px] = (unsigned)((r / n) | ((g / n) << 4) | ((b / n) << 8)); }
+          }
+          memcpy(px16, tmp, sizeof tmp);
+      }
+      for (py = 0; py < 32; py++) for (px = 0; px < 32; px++) { unsigned w16 = px16[py * 32 + px]; int o = (y0 + py) * 256 + x0 + px; em_can[o] = em_px(w16, 0); em_mem[o] = em_px(w16, ainv); } }
+    em_dirty = 1;
+found:
+    col = i % 7; row = i / 7; *u = (float)(col * EM_SLOT + 1); *v = (float)(row * EM_SLOT + 1); return 1;
+}
+static void glyph_draw(float x, float base, int px, unsigned ch, unsigned color, int bold) {
+    const GRec *g; const Slot *sl; float s, x1, y1; int pass, cls;
+    if (ch & EMO_FLAG) {
+        float u, v, sz = px * 1.2f;
+        if (!em_mem || !em_get((int)(ch & 0xFFFF), &u, &v) || !spend(176)) return;
+        gs->PrimAlphaEnable = GS_SETTING_ON;
+        x1 = x + px * 0.04f; y1 = base - px * 1.0f;
+        gsKit_prim_sprite_texture(gs, &emtex, x1, y1, u, v, x1 + sz, y1 + sz, u + 32, v + 32, 1, C_TEX(0xFFFFFFFF));
+        return;
+    }
+    if (ch < 33) return;
+    g = frec_fb(ch);
+    if (!g) return;
+    cls = (px <= 26) ? 0 : 1;
+    if (cls == 1 && g->w[1] == 0) cls = 0;
+    if (g->w[cls] == 0) return;
+    sl = tslot(g, cls);
+    if (!sl) return;
+    gs->PrimAlphaEnable = GS_SETTING_ON;
+    s = (float)px / (cls ? FA_PX1 : FA_PX0);
+    y1 = base - g->yo[cls] * s;
+    for (pass = 0; pass <= (bold ? 1 : 0); pass++) {
+        if (!spend(176)) return;
+        x1 = x + g->xo[cls] * s + pass * (px / 24 + 1);
+        gsKit_prim_sprite_texture(gs, &atlas, x1, y1, (float)sl->u, (float)sl->v, x1 + g->w[cls] * s, y1 + g->h[cls] * s,
+                                  (float)(sl->u + g->w[cls]), (float)(sl->v + g->h[cls]), 1, C_TEX(color));
+    }
+}
+
+/* ================= Arabic shaping + bidi (UAX #9, simplified) ================= */
+/* generated by gen_text_font.py */
+typedef struct { unsigned short base, iso, fin, ini, med; unsigned char jt; } ArForm; /* jt: 1 right-joining, 2 dual */
+static const ArForm ar_forms[] = {
+{0x0622,0xFE81,0xFE82,0xFE81,0xFE82,1},
+{0x0623,0xFE83,0xFE84,0xFE83,0xFE84,1},
+{0x0624,0xFE85,0xFE86,0xFE85,0xFE86,1},
+{0x0625,0xFE87,0xFE88,0xFE87,0xFE88,1},
+{0x0626,0xFE89,0xFE8A,0xFE8B,0xFE8C,2},
+{0x0627,0xFE8D,0xFE8E,0xFE8D,0xFE8E,1},
+{0x0628,0xFE8F,0xFE90,0xFE91,0xFE92,2},
+{0x0629,0xFE93,0xFE94,0xFE93,0xFE94,1},
+{0x062A,0xFE95,0xFE96,0xFE97,0xFE98,2},
+{0x062B,0xFE99,0xFE9A,0xFE9B,0xFE9C,2},
+{0x062C,0xFE9D,0xFE9E,0xFE9F,0xFEA0,2},
+{0x062D,0xFEA1,0xFEA2,0xFEA3,0xFEA4,2},
+{0x062E,0xFEA5,0xFEA6,0xFEA7,0xFEA8,2},
+{0x062F,0xFEA9,0xFEAA,0xFEA9,0xFEAA,1},
+{0x0630,0xFEAB,0xFEAC,0xFEAB,0xFEAC,1},
+{0x0631,0xFEAD,0xFEAE,0xFEAD,0xFEAE,1},
+{0x0632,0xFEAF,0xFEB0,0xFEAF,0xFEB0,1},
+{0x0633,0xFEB1,0xFEB2,0xFEB3,0xFEB4,2},
+{0x0634,0xFEB5,0xFEB6,0xFEB7,0xFEB8,2},
+{0x0635,0xFEB9,0xFEBA,0xFEBB,0xFEBC,2},
+{0x0636,0xFEBD,0xFEBE,0xFEBF,0xFEC0,2},
+{0x0637,0xFEC1,0xFEC2,0xFEC3,0xFEC4,2},
+{0x0638,0xFEC5,0xFEC6,0xFEC7,0xFEC8,2},
+{0x0639,0xFEC9,0xFECA,0xFECB,0xFECC,2},
+{0x063A,0xFECD,0xFECE,0xFECF,0xFED0,2},
+{0x0640,0x0640,0x0640,0x0640,0x0640,2},
+{0x0641,0xFED1,0xFED2,0xFED3,0xFED4,2},
+{0x0642,0xFED5,0xFED6,0xFED7,0xFED8,2},
+{0x0643,0xFED9,0xFEDA,0xFEDB,0xFEDC,2},
+{0x0644,0xFEDD,0xFEDE,0xFEDF,0xFEE0,2},
+{0x0645,0xFEE1,0xFEE2,0xFEE3,0xFEE4,2},
+{0x0646,0xFEE5,0xFEE6,0xFEE7,0xFEE8,2},
+{0x0647,0xFEE9,0xFEEA,0xFEEB,0xFEEC,2},
+{0x0648,0xFEED,0xFEEE,0xFEED,0xFEEE,1},
+{0x0649,0xFEEF,0xFEF0,0xFBE8,0xFBE9,2},
+{0x064A,0xFEF1,0xFEF2,0xFEF3,0xFEF4,2},
+{0x0679,0xFB66,0xFB67,0xFB68,0xFB69,2},
+{0x067A,0xFB5E,0xFB5F,0xFB60,0xFB61,2},
+{0x067B,0xFB52,0xFB53,0xFB54,0xFB55,2},
+{0x067E,0xFB56,0xFB57,0xFB58,0xFB59,2},
+{0x067F,0xFB62,0xFB63,0xFB64,0xFB65,2},
+{0x0680,0xFB5A,0xFB5B,0xFB5C,0xFB5D,2},
+{0x0683,0xFB76,0xFB77,0xFB78,0xFB79,2},
+{0x0684,0xFB72,0xFB73,0xFB74,0xFB75,2},
+{0x0686,0xFB7A,0xFB7B,0xFB7C,0xFB7D,2},
+{0x0687,0xFB7E,0xFB7F,0xFB80,0xFB81,2},
+{0x0688,0xFB88,0xFB89,0xFB88,0xFB89,1},
+{0x068C,0xFB84,0xFB85,0xFB84,0xFB85,1},
+{0x068D,0xFB82,0xFB83,0xFB82,0xFB83,1},
+{0x068E,0xFB86,0xFB87,0xFB86,0xFB87,1},
+{0x0691,0xFB8C,0xFB8D,0xFB8C,0xFB8D,1},
+{0x0698,0xFB8A,0xFB8B,0xFB8A,0xFB8B,1},
+{0x06A4,0xFB6A,0xFB6B,0xFB6C,0xFB6D,2},
+{0x06A6,0xFB6E,0xFB6F,0xFB70,0xFB71,2},
+{0x06A9,0xFB8E,0xFB8F,0xFB90,0xFB91,2},
+{0x06AD,0xFBD3,0xFBD4,0xFBD5,0xFBD6,2},
+{0x06AF,0xFB92,0xFB93,0xFB94,0xFB95,2},
+{0x06B1,0xFB9A,0xFB9B,0xFB9C,0xFB9D,2},
+{0x06B3,0xFB96,0xFB97,0xFB98,0xFB99,2},
+{0x06BA,0xFB9E,0xFB9F,0xFB9E,0xFB9F,1},
+{0x06BB,0xFBA0,0xFBA1,0xFBA2,0xFBA3,2},
+{0x06BE,0xFBAA,0xFBAB,0xFBAC,0xFBAD,2},
+{0x06C6,0xFBD9,0xFBDA,0xFBD9,0xFBDA,1},
+{0x06C7,0xFBD7,0xFBD8,0xFBD7,0xFBD8,1},
+{0x06C8,0xFBDB,0xFBDC,0xFBDB,0xFBDC,1},
+{0x06CB,0xFBDE,0xFBDF,0xFBDE,0xFBDF,1},
+{0x06CC,0xFBFC,0xFBFD,0xFBFE,0xFBFF,2},
+{0x06D0,0xFBE4,0xFBE5,0xFBE6,0xFBE7,2}
+};
+#define N_AR_FORMS 68
+/* lam+alef ligatures: alef variant, isolated, final */
+static const unsigned short ar_lig[][3] = {
+{0x0622,0xFEF5,0xFEF6},
+{0x0623,0xFEF7,0xFEF8},
+{0x0625,0xFEF9,0xFEFA},
+{0x0627,0xFEFB,0xFEFC}
+};
+#define N_AR_LIG 4
+
+static const ArForm *ar_find(unsigned cp) {
+    int lo = 0, hi = N_AR_FORMS - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (ar_forms[m].base == cp) return &ar_forms[m]; if (ar_forms[m].base < cp) lo = m + 1; else hi = m - 1; }
+    return NULL;
+}
+static int ar_is_mark(unsigned cp) { return (cp >= 0x64B && cp <= 0x65F) || cp == 0x670 || (cp >= 0x6D6 && cp <= 0x6DC) || (cp >= 0x6DF && cp <= 0x6E4) || cp == 0x6E7 || cp == 0x6E8 || (cp >= 0x6EA && cp <= 0x6ED) || (cp >= 0x610 && cp <= 0x61A); }
+static int ar_dual(unsigned cp) { const ArForm *f = ar_find(cp); return (f && f->jt == 2) || cp == 0x640 || cp == 0x200D; }
+static int ar_joins_back(unsigned cp) { const ArForm *f = ar_find(cp); return (f && f->jt >= 1) || cp == 0x640 || cp == 0x200D; }
+static int adv_tent(unsigned ch, int px) {       /* tentative width for Arabic letters: widest of all forms */
+    const ArForm *f; int a, b;
+    if (ch & EMO_FLAG) return adv8(ch, px);
+    f = ar_find(ch);
+    if (!f) return adv8(ch, px);
+    a = adv8(f->iso, px); b = adv8(f->fin, px); if (b > a) a = b; b = adv8(f->ini, px); if (b > a) a = b; b = adv8(f->med, px); if (b > a) a = b;
+    return a;
+}
+static int rtl_cp(unsigned cp) { return (cp >= 0x590 && cp <= 0x8FF) || (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E); }
+enum { B_L, B_R, B_AL, B_EN, B_ES, B_ET, B_AN, B_CS, B_NSM, B_BN, B_WS, B_ON };
+static int bidi_class(unsigned cp) {
+    if (cp & EMO_FLAG) return B_ON;
+    if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return B_L;
+        if (cp >= '0' && cp <= '9') return B_EN;
+        if (cp == '+' || cp == '-') return B_ES;
+        if (cp == '#' || cp == '$' || cp == '%') return B_ET;
+        if (cp == ',' || cp == '.' || cp == '/' || cp == ':') return B_CS;
+        if (cp == ' ' || cp == '\t') return B_WS;
+        return B_ON;
+    }
+    if (cp < 0xC0) { if (cp == 0xA0) return B_CS; if (cp == 0xAA || cp == 0xB5 || cp == 0xBA) return B_L; if (cp >= 0xA2 && cp <= 0xA5) return B_ET; if (cp == 0xB0 || cp == 0xB1) return B_ET; if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9) return B_EN; return B_ON; }
+    if (cp < 0x300) return (cp == 0xD7 || cp == 0xF7) ? B_ON : B_L;
+    if (cp < 0x370) return B_NSM;
+    if (cp < 0x590) return B_L;
+    if (cp < 0x600) return B_R;
+    if (cp < 0x700) {
+        if (cp <= 0x605) return B_AN; if (cp <= 0x607) return B_ON; if (cp == 0x608) return B_AL; if (cp <= 0x60A) return B_ET; if (cp == 0x60B) return B_AL; if (cp == 0x60C) return B_CS;
+        if (cp == 0x60D) return B_AL; if (cp <= 0x60F) return B_ON; if (cp <= 0x61A) return B_NSM; if (cp <= 0x61F) return B_AL; if (cp <= 0x64A) return B_AL; if (cp <= 0x65F) return B_NSM;
+        if (cp <= 0x669) return B_AN; if (cp == 0x66A) return B_ET; if (cp <= 0x66C) return B_AN; if (cp <= 0x66F) return B_AL; if (cp == 0x670) return B_NSM; if (cp <= 0x6D5) return B_AL;
+        if (cp <= 0x6DC) return B_NSM; if (cp == 0x6DD) return B_AN; if (cp == 0x6DE) return B_ON; if (cp <= 0x6E4) return B_NSM; if (cp <= 0x6E6) return B_AL; if (cp <= 0x6E8) return B_NSM;
+        if (cp == 0x6E9) return B_ON; if (cp <= 0x6ED) return B_NSM; if (cp <= 0x6EF) return B_AL; if (cp <= 0x6F9) return B_EN; return B_AL;
+    }
+    if (cp < 0x900) return B_AL;
+    if (cp >= 0x2000 && cp <= 0x200A) return B_WS;
+    if (cp >= 0x200B && cp <= 0x200D) return B_BN;
+    if (cp == 0x200E) return B_L; if (cp == 0x200F) return B_R;
+    if (cp >= 0x2010 && cp <= 0x2027) return B_ON;
+    if (cp >= 0x2030 && cp <= 0x2034) return B_ET;
+    if (cp >= 0x2028 && cp <= 0x2BFF) return (cp >= 0x20A0 && cp <= 0x20CF) ? B_ET : B_ON;
+    if (cp >= 0xFB1D && cp <= 0xFB4F) return B_R;
+    if (cp >= 0xFB50 && cp <= 0xFDFF) return (cp == 0xFD3E || cp == 0xFD3F) ? B_ON : B_AL;
+    if (cp >= 0xFE70 && cp <= 0xFEFF) return B_AL;
+    if (cp == 0xFFFD) return B_ON;
+    return B_L;
+}
+static unsigned mirror_cp(unsigned cp) {
+    switch (cp) { case '(': return ')'; case ')': return '('; case '[': return ']'; case ']': return '['; case '{': return '}'; case '}': return '{'; case '<': return '>'; case '>': return '<';
+        case 0xAB: return 0xBB; case 0xBB: return 0xAB; case 0x2039: return 0x203A; case 0x203A: return 0x2039; case 0x2190: return 0x2192; case 0x2192: return 0x2190; }
+    return cp;
+}
+static unsigned char bd_t[MAXGLYPH], bd_l[MAXGLYPH];
+static unsigned bd_c[MAXGLYPH], bd_o[MAXGLYPH];
+static int bd_ord[MAXGLYPH];
+/* input: logical cps c[0..n); output: shaped cps o[] (0 = hidden) and visual order ord[] */
+static void bidi_shape(const unsigned *c, int n, int base, unsigned *o, int *ord) {
+    int i, j, k, sos = base ? B_R : B_L, prev, ls, maxl = 0, minodd = 99, lv;
+    for (i = 0; i < n; i++) o[i] = c[i];
+    /* 1. Arabic joining */
+    for (i = 0; i < n; i++) {
+        const ArForm *f = ar_find(c[i]); int p, q, prevj, nextj;
+        if (!f) continue;
+        p = i - 1; while (p >= 0 && ar_is_mark(c[p])) p--;
+        prevj = p >= 0 && ar_dual(c[p]);
+        q = i + 1; while (q < n && ar_is_mark(c[q])) q++;
+        if (c[i] == 0x644 && q < n && (c[q] == 0x622 || c[q] == 0x623 || c[q] == 0x625 || c[q] == 0x627)) {
+            int t, done = 0;
+            for (t = 0; t < N_AR_LIG; t++) if (ar_lig[t][0] == c[q]) { o[i] = prevj ? ar_lig[t][2] : ar_lig[t][1]; o[q] = 0; i = q; done = 1; break; }
+            if (done) continue;
+        }
+        nextj = q < n && f->jt == 2 && ar_joins_back(c[q]);
+        if (f->jt == 2) o[i] = prevj ? (nextj ? f->med : f->fin) : (nextj ? f->ini : f->iso);
+        else o[i] = prevj ? f->fin : f->iso;
+    }
+    /* 2. bidi classes and weak rules */
+    for (i = 0; i < n; i++) bd_t[i] = (unsigned char)bidi_class(c[i]);
+    prev = sos; for (i = 0; i < n; i++) { if (bd_t[i] == B_NSM) bd_t[i] = (unsigned char)prev; else if (bd_t[i] != B_BN) prev = bd_t[i]; }
+    ls = sos; for (i = 0; i < n; i++) { if (bd_t[i] == B_L || bd_t[i] == B_R || bd_t[i] == B_AL) ls = bd_t[i]; else if (bd_t[i] == B_EN && ls == B_AL) bd_t[i] = B_AN; }
+    for (i = 0; i < n; i++) if (bd_t[i] == B_AL) bd_t[i] = B_R;
+    for (i = 1; i + 1 < n; i++) {
+        if (bd_t[i] == B_ES && bd_t[i - 1] == B_EN && bd_t[i + 1] == B_EN) bd_t[i] = B_EN;
+        else if (bd_t[i] == B_CS && bd_t[i - 1] == bd_t[i + 1] && (bd_t[i - 1] == B_EN || bd_t[i - 1] == B_AN)) bd_t[i] = bd_t[i - 1];
+    }
+    for (i = 0; i < n;) {
+        if (bd_t[i] == B_ET) { j = i; while (j < n && bd_t[j] == B_ET) j++; if ((i > 0 && bd_t[i - 1] == B_EN) || (j < n && bd_t[j] == B_EN)) for (k = i; k < j; k++) bd_t[k] = B_EN; i = j; } else i++;
+    }
+    for (i = 0; i < n; i++) if (bd_t[i] == B_ES || bd_t[i] == B_ET || bd_t[i] == B_CS) bd_t[i] = B_ON;
+    ls = sos; for (i = 0; i < n; i++) { if (bd_t[i] == B_L || bd_t[i] == B_R) ls = bd_t[i]; else if (bd_t[i] == B_EN && ls == B_L) bd_t[i] = B_L; }
+    /* 3. neutrals (N1/N2) */
+    for (i = 0; i < n;) {
+        if (bd_t[i] == B_WS || bd_t[i] == B_ON || bd_t[i] == B_BN) {
+            int before, after; j = i; while (j < n && (bd_t[j] == B_WS || bd_t[j] == B_ON || bd_t[j] == B_BN)) j++;
+            before = i == 0 ? sos : bd_t[i - 1]; after = j >= n ? sos : bd_t[j];
+            if (before == B_EN || before == B_AN) before = B_R; if (after == B_EN || after == B_AN) after = B_R;
+            { int d = (before == after) ? before : (base ? B_R : B_L); for (k = i; k < j; k++) bd_t[k] = (unsigned char)d; }
+            i = j;
+        } else i++;
+    }
+    /* 4. levels */
+    for (i = 0; i < n; i++) {
+        int t = bd_t[i];
+        if (!base) bd_l[i] = (unsigned char)(t == B_L ? 0 : t == B_R ? 1 : 2);
+        else bd_l[i] = (unsigned char)(t == B_R ? 1 : 2);
+    }
+    i = n - 1; while (i >= 0 && (bidi_class(c[i]) == B_WS || bidi_class(c[i]) == B_BN)) { bd_l[i] = (unsigned char)base; i--; }   /* L1 */
+    for (i = 0; i < n; i++) { if (bd_l[i] > maxl) maxl = bd_l[i]; if ((bd_l[i] & 1) && bd_l[i] < minodd) minodd = bd_l[i]; if (bd_l[i] & 1) o[i] = mirror_cp(o[i]); }
+    for (i = 0; i < n; i++) ord[i] = i;
+    for (lv = maxl; lv >= minodd && lv >= 1; lv--) {
+        for (i = 0; i < n;) {
+            if (bd_l[ord[i]] >= lv) { j = i; while (j < n && bd_l[ord[j]] >= lv) j++; for (k = 0; k < (j - i) / 2; k++) { int t = ord[i + k]; ord[i + k] = ord[j - 1 - k]; ord[j - 1 - k] = t; } i = j; } else i++;
+        }
+    }
+}
+/* ---- UI strings (UTF-8): shaped + reordered ---- */
+static int utf8_dec(const char **pp, const char *end) {
+    const unsigned char *p = (const unsigned char *)*pp; int c = *p, extra = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : 0, cp;
+    cp = extra == 3 ? (c & 7) : extra == 2 ? (c & 15) : extra == 1 ? (c & 31) : c; p++;
+    while (extra-- > 0 && (const char *)p < end && (*p & 0xC0) == 0x80) cp = (cp << 6) | (*p++ & 63);
+    *pp = (const char *)p; return cp;
+}
+static int neseq_ui(void); static int emo_exact_ui(unsigned cp);
+static int ui_prepare(const char *s, unsigned *o, int *ord, int max) {
+    unsigned c[256]; int n = 0, i, base = 0; const char *e = s + strlen(s);
+    while (*s && n < max && n < 255) {
+        unsigned cp = (unsigned)utf8_dec(&s, e);
+        if (cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D) continue;
+        if (cp >= 0x2190 && neseq_ui()) { int im = emo_exact_ui(cp); if (im >= 0) cp = EMO_FLAG | (unsigned)im; }
+        c[n++] = cp;
+    }
+    for (i = 0; i < n; i++) { int t = bidi_class(c[i]); if (t == B_L) { base = 0; break; } if (t == B_R || t == B_AL) { base = 1; break; } }
+    bidi_shape(c, n, base, o, ord);
+    return n;
+}
 static float str_draw(float x, float base, int px, unsigned color, const char *s) {
-    for (; *s; s++) { glyph_draw(x, base, px, (unsigned char)*s, color, 0); x += adv8((unsigned char)*s, px) / 8.0f; }
+    unsigned o[256]; int ord[256], n = ui_prepare(s, o, ord, 256), k;
+    for (k = 0; k < n; k++) { unsigned ch = o[ord[k]]; if (!ch) continue; glyph_draw(x, base, px, ch, color, 0); x += adv8(ch, px) / 8.0f; }
     return x;
 }
 static int str_w(const char *s, int px) {
-    int w = 0; for (; *s; s++) w += adv8((unsigned char)*s, px);
+    unsigned o[256]; int ord[256], n = ui_prepare(s, o, ord, 256), k, w = 0;
+    for (k = 0; k < n; k++) if (o[k]) w += adv8(o[k], px);
     return w / 8;
 }
 static GSTEXTURE uitex;
-static u32 *atlas_mem, *ui_mem;
+static u32 *ui_mem;
 static unsigned char ui_a[128 * 64];
 static void fill_tex(void) {
-    int n = FA_W * FA_H, i;
-    for (i = 0; i < n; i++) {
-        unsigned char b = font_atlas4[i >> 1];
-        int v = (i & 1) ? (b >> 4) : (b & 15), a = v * 128 / 15;
-        if (ainv) a = 128 - a;
-        atlas_mem[i] = ((u32)a << 24) | 0x00FFFFFF;
-    }
-    for (i = 0; i < 128 * 64; i++) {
-        int a = ui_a[i];
-        if (ainv) a = 128 - a;
-        ui_mem[i] = ((u32)a << 24) | 0x00FFFFFF;
-    }
+    int i;
+    for (i = 0; i < TA_W * TA_H; i++) ta_mem[i] = ta_px(ta_a[i]);
+    for (i = 0; i < 128 * 64; i++) { int a = ui_a[i]; if (ainv) a = 128 - a; ui_mem[i] = ((u32)a << 24) | 0x00FFFFFF; }
+    if (em_mem) for (i = 0; i < 256 * 256; i++) { u32 c = em_can[i]; int a = (int)(c >> 24); if (ainv) a = 128 - a; em_mem[i] = (c & 0x00FFFFFFu) | ((u32)a << 24); }
 }
 static void upload_tex(GSTEXTURE *t, int w, int h, u32 *mem) {
     memset(t, 0, sizeof *t);
@@ -134,7 +536,7 @@ static void upload_tex(GSTEXTURE *t, int w, int h, u32 *mem) {
 }
 static void make_textures(void) {
     int x, y;
-    atlas_mem = (u32 *)memalign(128, FA_W * FA_H * 4);
+    ta_mem = (u32 *)memalign(128, TA_W * TA_H * 4);
     ui_mem = (u32 *)memalign(128, 128 * 64 * 4);
     memset(ui_a, 0, sizeof ui_a);
     /* UI texture 128x64: [2..34]x[2..34] rounded-corner mask, [66..98]x[2..34] shadow falloff */
@@ -146,17 +548,28 @@ static void make_textures(void) {
         t = t * t * (3 - 2 * t);
         ui_a[(y + 2) * 128 + (x + 66)] = (unsigned char)(t * 128);
     }
+    if (neseq) { em_can = (u32 *)malloc(256 * 256 * 4); em_mem = (u32 *)memalign(128, 256 * 256 * 4); }
+    ta_clear();
+    if (em_mem) em_clear();
     fill_tex();
-    upload_tex(&atlas, FA_W, FA_H, atlas_mem);
+    upload_tex(&atlas, TA_W, TA_H, ta_mem);
     upload_tex(&uitex, 128, 64, ui_mem);
+    if (em_mem) upload_tex(&emtex, 256, 256, em_mem);
 }
 static void refresh_textures(void) {
     fill_tex();
     gsKit_texture_upload(gs, &atlas);
     gsKit_texture_upload(gs, &uitex);
+    if (em_mem) gsKit_texture_upload(gs, &emtex);
+}
+static void tex_flush(void) {                  /* send glyphs/emoji loaded during this frame to VRAM */
+    if (ta_dirty) { gsKit_texture_upload(gs, &atlas); ta_dirty = 0; }
+    if (em_dirty && em_mem) { gsKit_texture_upload(gs, &emtex); em_dirty = 0; }
 }
 static void frame_begin(void) {
     pbytes = 0;
+    if (ta_full) ta_clear();
+    if (em_full) em_clear();
     gsKit_clear(gs, GS_SETREG_RGBAQ(0, 0, 0, 0, 0));
     gs->PrimAlphaEnable = GS_SETTING_ON;
     gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
@@ -213,7 +626,7 @@ static void soft_shadow(float x1, float y1, float x2, float y2, float b, unsigne
 typedef struct {
     unsigned color, bg, bg2, border, shadow, under;   /* 0xAArrggbb, 0 = none */
     int size, il, ir, mt, mb, ml, mr, pt, pb, pl, pr, bw, radius, blur, sdx, sdy, maxw, wpct;
-    unsigned char bold, underline, align, nodisplay, pre, mauto, gdir, tsi;
+    unsigned char bold, underline, align, nodisplay, pre, mauto, gdir, tsi, dir;
     short link;
 } Style;
 
@@ -405,9 +818,10 @@ static void apply_prop(Style *s, const char *name, char *val, int pass, int psiz
     }
     else if (!strcmp(name, "text-decoration")) { s->underline = stristr_(val, "underline") != NULL; }
     else if (!strcmp(name, "text-align")) {
-        if (ieq_n(val, "center", 6)) s->align = 1; else if (ieq_n(val, "right", 5)) s->align = 2; else if (ieq_n(val, "left", 4)) s->align = 0;
+        if (ieq_n(val, "center", 6)) s->align = 1; else if (ieq_n(val, "right", 5)) s->align = 2; else if (ieq_n(val, "left", 4)) s->align = 3; else if (ieq_n(val, "start", 5)) s->align = 0; else if (ieq_n(val, "end", 3)) s->align = s->dir == 2 ? 3 : 2;
     }
     else if (!strcmp(name, "display")) { if (ieq_n(val, "none", 4)) s->nodisplay = 1; }
+    else if (!strcmp(name, "direction")) { s->dir = ieq_n(val, "rtl", 3) ? 2 : ieq_n(val, "ltr", 3) ? 1 : 0; }
     else if (!strcmp(name, "white-space")) { s->pre = ieq_n(val, "pre", 3); }
     else if (!strcmp(name, "margin")) { int ah = 0; four_lengths(s, val, &s->mt, &s->mr, &s->mb, &s->ml, &ah); s->mauto = (unsigned char)ah; }
     else if (!strcmp(name, "padding")) { int ah; four_lengths(s, val, &s->pt, &s->pr, &s->pb, &s->pl, &ah); }
@@ -546,8 +960,8 @@ static int has_class(const char *list, const char *cls) {
 }
 
 /* ================= layout ================= */
-typedef struct { unsigned short ch; unsigned char px, fl; int x8; short link; unsigned char tsi, pad; unsigned color, bg; } Glyph;
-typedef struct { int first, count, y, h, base, x0, w, align, kind; } Line;
+typedef struct { unsigned ch; unsigned short w8; unsigned char px, fl, tsi, lvl; int x8; short link; unsigned color, bg; } Glyph;
+typedef struct { int first, count, y, h, base, x0, w, align, kind; unsigned char cx, dirsty; } Line;
 typedef struct { int x1, y1, x2, y2, bw, radius, blur, sdx, sdy, gdir; unsigned bg, bg2, border, shadow, under; } Box;
 static Glyph glyphs[MAXGLYPH];
 static Line lines[MAXLINES];
@@ -555,7 +969,8 @@ static Box boxes[MAXBOX];
 static int nglyph, nline, nbox, open_line, pen8, cur_y, pend_margin, maxpx_open, doc_h;
 static char hrefs[MAXLINKS][PATHLEN];
 static int nlinks, linky[MAXLINKS], linkh[MAXLINKS];
-static char title[64];
+static char title[128];
+static int para_rtl = -1;
 
 static void set_margin(int m) { if (m > pend_margin) pend_margin = m; }
 static void line_begin(void) {
@@ -565,19 +980,34 @@ static void line_begin(void) {
     L = &lines[nline]; memset(L, 0, sizeof *L);
     L->first = nglyph; L->y = cur_y; L->x0 = PADX + cur.il;
     L->w = SW - 2 * PADX - cur.il - cur.ir; if (L->w < 100) L->w = 100;
-    L->align = cur.align;
+    L->align = cur.align; L->dirsty = cur.dir;
     open_line = 1; pen8 = 0; maxpx_open = 0;
 }
+static int line_complex(Line *L, int end) {        /* shaping + bidi reordering; returns visible width (1/8 px) */
+    int n = end - L->first, i, k, x = 0, trail; Glyph *g = &glyphs[L->first];
+    int rtl = L->dirsty == 2 ? 1 : (L->dirsty == 1 ? 0 : para_rtl == 1);
+    for (i = 0; i < n; i++) bd_c[i] = g[i].ch;
+    bidi_shape(bd_c, n, rtl, bd_o, bd_ord);
+    for (i = 0; i < n; i++) if (g[i].ch != bd_o[i]) { g[i].ch = bd_o[i]; g[i].w8 = (unsigned short)(bd_o[i] ? adv8(bd_o[i], g[i].px) : 0); }
+    trail = n; while (trail > 0 && (g[trail - 1].ch == ' ' || g[trail - 1].ch == 0)) trail--;
+    for (k = 0; k < n; k++) { i = bd_ord[k]; g[i].x8 = x; if (i < trail) x += g[i].w8; }
+    return x;
+}
 static void line_end(void) {
-    Line *L; int i, last, w8, sh;
+    Line *L; int i, last, w8, sh, rtl, a, end;
     if (!open_line) return;
-    L = &lines[nline]; L->count = nglyph - L->first;
-    last = nglyph - 1;
-    while (last >= L->first && glyphs[last].ch == ' ') last--;
-    w8 = last >= L->first ? glyphs[last].x8 + adv8(glyphs[last].ch, glyphs[last].px) : 0;
-    if (L->align && L->kind == 0) {
-        sh = (L->align == 1) ? (L->w * 8 - w8) / 2 : (L->w * 8 - w8);
-        if (sh > 0) for (i = L->first; i < nglyph; i++) glyphs[i].x8 += sh;
+    L = &lines[nline]; end = nglyph; L->count = end - L->first;
+    rtl = L->dirsty == 2 ? 1 : (L->dirsty == 1 ? 0 : para_rtl == 1);
+    if (L->kind == 0 && (L->cx || rtl)) w8 = line_complex(L, end);
+    else {
+        last = end - 1;
+        while (last >= L->first && glyphs[last].ch == ' ') last--;
+        w8 = last >= L->first ? glyphs[last].x8 + glyphs[last].w8 : 0;
+    }
+    a = L->align; if (a == 0) a = rtl ? 2 : 3;
+    if (a != 3 && L->kind == 0) {
+        sh = (a == 1) ? (L->w * 8 - w8) / 2 : (L->w * 8 - w8);
+        if (sh > 0) for (i = L->first; i < end; i++) glyphs[i].x8 += sh;
     }
     if (maxpx_open == 0) maxpx_open = cur.size;
     if (L->kind == 0) { L->base = maxpx_open; L->h = maxpx_open * 13 / 10; }
@@ -586,19 +1016,22 @@ static void line_end(void) {
 static void wrap(void) {
     Line *L = &lines[nline];
     int s = nglyph - 1, mv, nmv, i, save, base8, mx = 0;
+    unsigned char cxs = L->cx;
     while (s >= L->first && glyphs[s].ch != ' ') s--;
     if (s < L->first) { line_end(); line_begin(); return; }
     mv = s + 1; nmv = nglyph - mv; save = nglyph;
     nglyph = mv; line_end(); line_begin();
     nglyph = save;
+    lines[nline].cx = cxs;
     base8 = glyphs[mv].x8;
     for (i = mv; i < nglyph; i++) { glyphs[i].x8 -= base8; if (glyphs[i].px > mx) mx = glyphs[i].px; }
-    pen8 = nmv ? glyphs[nglyph - 1].x8 + adv8(glyphs[nglyph - 1].ch, glyphs[nglyph - 1].px) : 0;
+    pen8 = nmv ? glyphs[nglyph - 1].x8 + glyphs[nglyph - 1].w8 : 0;
     maxpx_open = mx;
 }
-static void add_glyph(int ch) {
-    Glyph *g; int a;
+static void add_glyph(unsigned ch) {
+    Glyph *g; int a, bc;
     if (cur.nodisplay || nglyph >= MAXGLYPH - 2 || nline >= MAXLINES - 3) return;
+    if (!(ch & EMO_FLAG) && ch != ' ' && ch != 0xA0 && !frec(ch)) ch = frec(0xFFFD) ? 0xFFFDu : (unsigned)'?';
     if (!open_line) {
         if (ch == ' ' && !cur.pre) return;
         line_begin();
@@ -608,14 +1041,16 @@ static void add_glyph(int ch) {
         if (nglyph == lines[nline].first) return;
         if (glyphs[nglyph - 1].ch == ' ') return;
     }
-    a = adv8(ch, cur.size);
+    a = adv_tent(ch, cur.size);
     if (!cur.pre && ch != ' ' && pen8 + a > lines[nline].w * 8) wrap();
     if (pen8 > 30000) return;
     g = &glyphs[nglyph++];
-    g->ch = (unsigned short)ch; g->px = (unsigned char)cur.size; g->fl = (unsigned char)((cur.bold ? 1 : 0) | (cur.underline ? 2 : 0));
-    g->x8 = pen8; g->link = cur.link; g->color = cur.color; g->bg = cur.bg; g->tsi = cur.tsi;
+    g->ch = ch; g->w8 = (unsigned short)a; g->px = (unsigned char)cur.size; g->fl = (unsigned char)((cur.bold ? 1 : 0) | (cur.underline ? 2 : 0));
+    g->x8 = pen8; g->link = cur.link; g->color = cur.color; g->bg = cur.bg; g->tsi = cur.tsi; g->lvl = 0;
     pen8 += a;
     if (cur.size > maxpx_open) maxpx_open = cur.size;
+    if (rtl_cp(ch)) lines[nline].cx = 1;
+    if (para_rtl < 0) { bc = bidi_class(ch); if (bc == B_L) para_rtl = 0; else if (bc == B_R || bc == B_AL) para_rtl = 1; }
 }
 static void add_str(const char *s) { while (*s) add_glyph((unsigned char)*s++); }
 static void flush_line(void) { if (open_line) line_end(); }
@@ -648,6 +1083,7 @@ static void pop_frame(void) {
         if (f->padafter > 0) { cur_y += pend_margin; pend_margin = 0; cur_y += f->padafter; }
         if (f->box >= 0) boxes[f->box].y2 = cur_y;
         set_margin(f->st.mb);
+        para_rtl = -1;
     }
     sp--;
     cur = sp > 0 ? stk[sp - 1].st : root_style;
@@ -752,7 +1188,8 @@ static void open_tag(const char *name, const char *attrs) {
     }
     if (get_attr(attrs, "bgcolor", buf, 40) && parse_color(buf, &c)) s.bg = c;
     if ((!strcmp(name, "body")) && get_attr(attrs, "text", buf, 40) && parse_color(buf, &c) && c) s.color = c;
-    if (get_attr(attrs, "align", buf, 12)) { if (ieq_n(buf, "center", 6)) s.align = 1; else if (ieq_n(buf, "right", 5)) s.align = 2; else if (ieq_n(buf, "left", 4)) s.align = 0; }
+    if (get_attr(attrs, "align", buf, 12)) { if (ieq_n(buf, "center", 6)) s.align = 1; else if (ieq_n(buf, "right", 5)) s.align = 2; else if (ieq_n(buf, "left", 4)) s.align = 3; }
+    if (get_attr(attrs, "dir", buf, 8)) { s.dir = ieq_n(buf, "rtl", 3) ? 2 : ieq_n(buf, "ltr", 3) ? 1 : 0; }
     for (k = 0; k < nrules; k++) {
         Rule *r = &rules[k];
         if (r->tag[0] && strcmp(r->tag, name)) continue;
@@ -766,7 +1203,7 @@ static void open_tag(const char *name, const char *attrs) {
     }
     if (block && !s.nodisplay) {
         int il0, ir0, avail, mw, top, hasbox;
-        flush_line(); set_margin(s.mt);
+        flush_line(); set_margin(s.mt); para_rtl = -1;
         il0 = cur.il + s.ml; ir0 = cur.ir + s.mr;
         avail = SW - 2 * PADX - il0 - ir0;
         mw = s.wpct ? avail * s.wpct / 100 : s.maxw;
@@ -798,7 +1235,7 @@ static void open_tag(const char *name, const char *attrs) {
         int j; char num[16];
         for (j = n - 1; j >= 0; j--) if (!strcmp(stk[j].name, "ul") || !strcmp(stk[j].name, "ol")) break;
         if (j >= 0 && !strcmp(stk[j].name, "ol")) { snprintf(num, sizeof num, "%d. ", ++stk[j].ctr); add_str(num); }
-        else { add_glyph(127); add_glyph(' '); }
+        else { add_glyph(0x2022); add_glyph(' '); }
     }
     if ((!strcmp(name, "td") || !strcmp(name, "th")) && !cur.nodisplay && open_line && nglyph > lines[nline].first) {
         Style sv = cur; cur.color = 0xFF808080; cur.bold = 0; cur.underline = 0; cur.bg = 0; cur.link = -1; cur.tsi = 0;
@@ -807,30 +1244,24 @@ static void open_tag(const char *name, const char *attrs) {
 }
 
 static int entity(const char *s, int *len) {
-    static const struct { const char *n; int c; } en[] = {{"amp",'&'},{"lt",'<'},{"gt",'>'},{"quot",'"'},{"apos",'\''},{"nbsp",' '},
-        {"mdash",'-'},{"ndash",'-'},{"lsquo",'\''},{"rsquo",'\''},{"ldquo",'"'},{"rdquo",'"'},{"bull",127},{"hellip",'.'},{"copy",'c'},{"middot",127}};
+    static const struct { const char *n; int c; } en[] = {{"amp",'&'},{"lt",'<'},{"gt",'>'},{"quot",'"'},{"apos",'\''},{"nbsp",0xA0},
+        {"mdash",0x2014},{"ndash",0x2013},{"lsquo",0x2018},{"rsquo",0x2019},{"ldquo",0x201C},{"rdquo",0x201D},{"bull",0x2022},{"hellip",0x2026},{"copy",0xA9},{"reg",0xAE},
+        {"trade",0x2122},{"laquo",0xAB},{"raquo",0xBB},{"euro",0x20AC},{"pound",0xA3},{"yen",0xA5},{"cent",0xA2},{"deg",0xB0},{"times",0xD7},{"divide",0xF7},{"plusmn",0xB1},
+        {"larr",0x2190},{"rarr",0x2192},{"uarr",0x2191},{"darr",0x2193},{"hearts",0x2665},{"middot",0xB7},{"lrm",0x200E},{"rlm",0x200F},{"zwj",0x200D},{"zwnj",0x200C},
+        {"shy",0xAD},{"para",0xB6},{"sect",0xA7},{"check",0x2713},{"star",0x2606},{"infin",0x221E},{"ne",0x2260},{"le",0x2264},{"ge",0x2265}};
     const char *semi = strchr(s, ';'); int l, i;
-    if (!semi || semi - s > 9) return -1;
+    if (!semi || semi - s > 10) return -1;
     l = (int)(semi - s) - 1; *len = l + 2;
     if (s[1] == '#') {
         long v = (s[2] == 'x' || s[2] == 'X') ? strtol(s + 3, NULL, 16) : strtol(s + 2, NULL, 10);
-        return (v >= 32 && v < 127) ? (int)v : (v == 0x2022 ? 127 : '?');
+        return (v > 0 && v < 0x110000) ? (int)v : -1;
     }
-    for (i = 0; i < 16; i++) if ((int)strlen(en[i].n) == l && !strncmp(s + 1, en[i].n, l)) return en[i].c;
+    for (i = 0; i < (int)(sizeof en / sizeof en[0]); i++) if ((int)strlen(en[i].n) == l && !strncmp(s + 1, en[i].n, l)) return en[i].c;
     return -1;
 }
-static int map_cp(int cp) {
-    if (cp < 128) return cp;
-    switch (cp) {
-        case 0x2018: case 0x2019: return '\'';
-        case 0x201C: case 0x201D: return '"';
-        case 0x2013: case 0x2014: return '-';
-        case 0x2022: case 0xB7: return 127;
-        case 0xA0: return ' ';
-    }
-    return '?';
-}
-static void text_char(int ch) {
+static void text_char(unsigned ch) {
+    if (ch == 0xFE0F || ch == 0xFE0E || ch == 0xAD || ch == 0x200B || ch == 0xFEFF) return;
+    if (ch < 32 && ch != '\n' && ch != '\r' && ch != '\t') return;
     if (cur.pre) {
         if (ch == '\r') return;
         if (ch == '\n') { br(); return; }
@@ -840,9 +1271,36 @@ static void text_char(int ch) {
     if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') add_glyph(' ');
     else add_glyph(ch);
 }
+/* ---- emoji sequence matching (longest match against the table in ps2emoji.dat) ---- */
+static unsigned ebuf[12]; static int en_;
+static int emo_cmp(const ESeq *e, const unsigned *c, int n) {
+    int m = e->n < n ? e->n : n, i;
+    for (i = 0; i < m; i++) if (e->cps[i] != c[i]) return e->cps[i] < c[i] ? -1 : 1;
+    return e->n == n ? 0 : (e->n < n ? -1 : 1);
+}
+static int emo_lb(const unsigned *c, int n) { int lo = 0, hi = neseq; while (lo < hi) { int m = (lo + hi) / 2; if (emo_cmp(&eseq[m], c, n) < 0) lo = m + 1; else hi = m; } return lo; }
+static int emo_isprefix(const unsigned *c, int n) { int i = emo_lb(c, n), k; if (i >= neseq || eseq[i].n < n) return 0; for (k = 0; k < n; k++) if (eseq[i].cps[k] != c[k]) return 0; return 1; }
+static int emo_exact(const unsigned *c, int n) { int i = emo_lb(c, n); if (i < neseq && eseq[i].n == n && emo_cmp(&eseq[i], c, n) == 0) return eseq[i].img; return -1; }
+static int neseq_ui(void) { return neseq > 0; }
+static int emo_exact_ui(unsigned cp) { unsigned c1[1]; c1[0] = cp; return emo_exact(c1, 1); }
+static void emo_emit(int final) {
+    while (en_ > 0) {
+        int k, img = -1;
+        if (!final && en_ < 12 && emo_isprefix(ebuf, en_)) return;
+        for (k = en_; k >= 1; k--) { img = emo_exact(ebuf, k); if (img >= 0) break; }
+        if (img >= 0) add_glyph(EMO_FLAG | (unsigned)img); else { k = 1; text_char(ebuf[0]); }
+        memmove(ebuf, ebuf + k, (en_ - k) * sizeof(unsigned)); en_ -= k;
+    }
+}
+static void emo_flush(void) { emo_emit(1); }
+static void text_cp(unsigned cp) {
+    if (!neseq || (en_ == 0 && cp < 0x80 && !(cp >= '0' && cp <= '9') && cp != '#' && cp != '*')) { text_char(cp); return; }
+    ebuf[en_++] = cp; emo_emit(0);
+}
 
 static void layout(const char *buf, int n) {
     int i = 0, k;
+    en_ = 0; para_rtl = -1;
     nglyph = nline = nbox = open_line = pen8 = pend_margin = 0; cur_y = 8 * zoom / 100;
     nlinks = 0; nrules = 0; ntsh = 1; title[0] = 0; sp = 0; page_bg = 0xFFFFFFFF; page_bg2 = 0; page_gdir = 0;
     memset(&cur, 0, sizeof cur);
@@ -851,6 +1309,7 @@ static void layout(const char *buf, int n) {
     while (i < n) {
         unsigned char c = (unsigned char)buf[i];
         if (c == '<') {
+            emo_flush();
             if (!strncmp(buf + i, "<!--", 4)) { const char *e = strstr(buf + i + 4, "-->"); i = e ? (int)(e - buf) + 3 : n; continue; }
             {
                 const char *e = strchr(buf + i, '>');
@@ -873,9 +1332,9 @@ static void layout(const char *buf, int n) {
                 }
                 if (!strcmp(name, "title")) {
                     const char *q = stristr_(buf + i, "</title"); int end = q ? (int)(q - buf) : n, t = 0;
-                    for (k = i; k < end && t < 63; k++) {
+                    for (k = i; k < end && t < 126; k++) {
                         unsigned char ch = (unsigned char)buf[k]; if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-                        if (ch >= 32 && ch < 127 && !(ch == ' ' && (t == 0 || title[t - 1] == ' '))) title[t++] = (char)ch;
+                        if (ch >= 32 && ch != 127 && !(ch == ' ' && (t == 0 || title[t - 1] == ' '))) title[t++] = (char)ch;
                     }
                     title[t] = 0; i = end; continue;
                 }
@@ -883,16 +1342,17 @@ static void layout(const char *buf, int n) {
                 continue;
             }
         }
-        if (c == '&') { int l, v = entity(buf + i, &l); if (v >= 0) { text_char(v); i += l; continue; } }
+        if (c == '&') { int l, v = entity(buf + i, &l); if (v >= 0) { text_cp((unsigned)v); i += l; continue; } }
         if (c >= 0x80) {
             int cp = 0, extra = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : 0;
             cp = extra == 3 ? (c & 7) : extra == 2 ? (c & 15) : extra == 1 ? (c & 31) : 0;
             i++;
             while (extra-- > 0 && i < n && (buf[i] & 0xC0) == 0x80) cp = (cp << 6) | (buf[i++] & 63);
-            text_char(map_cp(cp)); continue;
+            text_cp((unsigned)cp); continue;
         }
-        text_char(c); i++;
+        text_cp(c); i++;
     }
+    emo_flush();
     while (sp > 0) pop_frame();
     flush_line();
     doc_h = cur_y + 16;
@@ -1095,7 +1555,7 @@ static void draw_view(void) {
             for (j = 0; j < L->count; j++) {
                 Glyph *g = &glyphs[L->first + j];
                 if (g->link == sel) {
-                    float x = L->x0 + g->x8 / 8.0f, e = x + adv8(g->ch, g->px) / 8.0f;
+                    float x = L->x0 + g->x8 / 8.0f, e = x + g->w8 / 8.0f;
                     if (x < mn) mn = x; if (e > mx) mx = e;
                 }
             }
@@ -1107,17 +1567,18 @@ static void draw_view(void) {
         for (j = 0; j <= L->count; j++) {            /* inline backgrounds, merged into runs */
             Glyph *g = j < L->count ? &glyphs[L->first + j] : NULL;
             unsigned bgc = g ? g->bg : 0;
-            if (g && bgc && bgc == runbg) { runx2 = L->x0 + g->x8 / 8.0f + adv8(g->ch, g->px) / 8.0f; continue; }
+            if (g && bgc && bgc == runbg) { runx2 = L->x0 + g->x8 / 8.0f + g->w8 / 8.0f; continue; }
             if (runbg) rrect(runx1, (float)(sy + 1), runx2, (float)(sy + L->h - 1), 3, runbg, runbg);
             runbg = bgc;
-            if (g && bgc) { runx1 = L->x0 + g->x8 / 8.0f; runx2 = runx1 + adv8(g->ch, g->px) / 8.0f; }
+            if (g && bgc) { runx1 = L->x0 + g->x8 / 8.0f; runx2 = runx1 + g->w8 / 8.0f; }
         }
         for (j = 0; j < L->count; j++) {
             Glyph *g = &glyphs[L->first + j];
-            float x = L->x0 + g->x8 / 8.0f, base = (float)(sy + L->base), aw = adv8(g->ch, g->px) / 8.0f;
+            float x = L->x0 + g->x8 / 8.0f, base = (float)(sy + L->base), aw = g->w8 / 8.0f;
+            if (!g->ch) continue;
             if (g->tsi) glyph_draw(x + tsh[g->tsi].dx, base + tsh[g->tsi].dy, g->px, g->ch, tsh[g->tsi].c, g->fl & 1);
             glyph_draw(x, base, g->px, g->ch, (sel >= 0 && g->link == sel) ? 0xFF1A2040 : g->color, g->fl & 1);
-            if ((g->fl & 2) && g->ch != ' ') rect(x, base + g->px / 8 + 1, x + aw, base + g->px / 8 + 2 + g->px / 20, (sel >= 0 && g->link == sel) ? 0xFF1A2040 : g->color);
+            if ((g->fl & 2) && g->ch != ' ' && !(g->ch & EMO_FLAG)) rect(x, base + g->px / 8 + 1, x + aw, base + g->px / 8 + 2 + g->px / 20, (sel >= 0 && g->link == sel) ? 0xFF1A2040 : g->color);
         }
     }
     snprintf(b, sizeof b, "%d%%", zoom);
@@ -1175,6 +1636,7 @@ static void pad_init(void) {
     padInit(0); padPortOpen(0, 0, padBuf);
     do { s = padGetState(0, 0); } while (s != PAD_STATE_STABLE && s != PAD_STATE_FINDCTP1);
 }
+static char fontdir[PATHLEN];
 static void gfx_init(void) {
     gs = gsKit_init_global_custom(2 * 1024 * 1024, 64 * 1024);
     gs->Height = (gs->Mode == GS_MODE_PAL) ? 512 : 448;
@@ -1187,6 +1649,7 @@ static void gfx_init(void) {
     gsKit_mode_switch(gs, GS_ONESHOT);
     gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
     SW = gs->Width; SH = gs->Height;
+    fonts_load(fontdir); emoji_load(fontdir);
     make_textures();
 }
 static char cfgpath[PATHLEN];
@@ -1219,6 +1682,7 @@ int main(int argc, char **argv) {
         else snprintf(cfgpath, sizeof cfgpath, "%shtmlviewer.cfg", path);
     }
     cfg_load();
+    strcpy(fontdir, path);
     gfx_init();
     if (!list_dir(path)) { path[0] = 0; list_dir(path); }
     for (;;) {
@@ -1268,6 +1732,7 @@ int main(int argc, char **argv) {
             if (fade > 0) fade--;
             draw_view();
         }
+        tex_flush();
         gsKit_queue_exec(gs);
         gsKit_sync_flip(gs);
     }
